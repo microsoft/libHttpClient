@@ -29,6 +29,10 @@
 #include <thread>
 #include <vector>
 
+// Private test API from Source/Task/XTaskQueuePriv.h (that header needs the
+// library's internal pch macros, so declare just what we use).
+STDAPI_(bool) XTaskQueueUninitialize(_In_ uint32_t timeoutMilliseconds) noexcept;
+
 namespace
 {
 
@@ -140,13 +144,21 @@ int main()
     std::printf("[taskqueue-concurrent-submit] %u rounds of %u producers x %u callbacks\n", c_rounds, c_producers, c_callbacksPerProducer);
     std::fflush(stdout);
 
-    for (unsigned round = 0; round < c_rounds; ++round)
+    bool ok = true;
+    for (unsigned round = 0; round < c_rounds && ok; ++round)
     {
-        if (!RunRound(round))
-        {
-            std::fflush(stdout);
-            return 1;
-        }
+        ok = RunRound(round);
+    }
+
+    // A closed queue's last reference can be dropped on a pool thread after
+    // RunRound returns. Wait for it so process exit doesn't destroy library
+    // globals that thread is still using.
+    XTaskQueueUninitialize(5000);
+
+    if (!ok)
+    {
+        std::fflush(stdout);
+        return 1;
     }
 
     std::printf("[taskqueue-concurrent-submit] PASSED\n");

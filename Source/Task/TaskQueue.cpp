@@ -115,10 +115,23 @@ namespace ApiRefs
     
     void GlobalRelease()
     {
-        auto priorRefs = g_globalApiRefs.fetch_sub(1);
-        if (priorRefs == 1)
+        // Only the final 1 -> 0 transition takes the wait mutex. Making that
+        // decrement and its notify a single critical section means a waiter
+        // can't observe zero refs until this thread is done with the mutex
+        // and cv, so WaitZeroRefs is a real barrier (e.g. before process exit
+        // destroys these globals while a timer or pool thread is releasing).
+        uint32_t refs = g_globalApiRefs.load();
+        while (refs > 1)
         {
-            std::unique_lock<std::mutex> lock(g_waitMutex);
+            if (g_globalApiRefs.compare_exchange_weak(refs, refs - 1))
+            {
+                return;
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(g_waitMutex);
+        if (g_globalApiRefs.fetch_sub(1) == 1)
+        {
             g_waitCv.notify_all();
         }
     }
@@ -126,16 +139,10 @@ namespace ApiRefs
     bool WaitZeroRefs(_In_ uint32_t timeoutMilliseconds)
     {
         // We are called after queues are deleted so it could be
-        // possible that the cv doesn't get signaled, so check for
-        // zero first before waiting.
+        // possible that the cv doesn't get signaled, so the predicate
+        // checks for zero before waiting.
         std::unique_lock<std::mutex> lock(g_waitMutex);
-        if (g_globalApiRefs.load() != 0)
-        {
-            g_waitCv.wait_for(lock, std::chrono::milliseconds(timeoutMilliseconds));
-            return g_globalApiRefs == 0;
-        }
-
-        return true;
+        return g_waitCv.wait_for(lock, std::chrono::milliseconds(timeoutMilliseconds), []() { return g_globalApiRefs.load() == 0; });
     }
 
 #ifdef HC_UNITTEST_API
