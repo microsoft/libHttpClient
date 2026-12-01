@@ -16,6 +16,19 @@ Command-line builds (and CI) need:
   `sdkmanager --install "ndk;27.2.12479018" "cmake;3.18.1" "platforms;android-34"`
   (the SDK command-line tools themselves require JDK 17 to run).
 
+The host-only metadata regression needs CMake 3.18+, Ninja, Python 3 and a host
+C/C++ compiler (a Visual Studio Developer Command Prompt on Windows):
+
+```sh
+python Tests/test_android_link_metadata.py
+```
+
+Run it from the repository root. It configures the actual Android CMake project
+without compiling or restoring dependencies, and checks static/shared
+Debug/Release metadata. Linker options must not appear as runtime library paths:
+AGP 4.2's file-API reader otherwise treats an absolute version-script flag as an
+invalid Windows filename. Actual Android compile/package validation is separate.
+
 ## Outputs
 
 This project produces binaries for the above projects for both their native
