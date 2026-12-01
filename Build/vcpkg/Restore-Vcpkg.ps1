@@ -55,10 +55,6 @@ try
 
     Write-Host "Restoring libHttpClient third-party sources ($($depPaths -join ', '))..."
 
-    & (Join-Path $PSScriptRoot "Bootstrap-Vcpkg.ps1") -VcpkgRoot $VcpkgRoot
-    $VcpkgRoot = $env:XBBL_VCPKG_ROOT
-    $vcpkg = Join-Path $VcpkgRoot "vcpkg.exe"
-
     $installRoot = Join-Path $PSScriptRoot "vcpkg_installed"
     $vcpkgArgs = @("install", "--x-manifest-root=$PSScriptRoot", "--x-install-root=$installRoot")
     if ($BlockOrigin)
@@ -66,8 +62,29 @@ try
         $vcpkgArgs += "--x-asset-sources=clear;x-azurl,$terrapin;x-block-origin"
     }
 
-    & $vcpkg @vcpkgArgs
-    if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed with exit code $LASTEXITCODE." }
+    # GitHub intermittently rejects release downloads (vcpkg.exe, ninja, source archives), e.g.
+    # with HTTP 618, and vcpkg treats that as permanent. Retry the network steps with a backoff.
+    $attempts = 4
+    for ($attempt = 1; ; $attempt++)
+    {
+        try
+        {
+            & (Join-Path $PSScriptRoot "Bootstrap-Vcpkg.ps1") -VcpkgRoot $VcpkgRoot
+            $VcpkgRoot = $env:XBBL_VCPKG_ROOT
+            $vcpkg = Join-Path $VcpkgRoot "vcpkg.exe"
+
+            & $vcpkg @vcpkgArgs
+            if ($LASTEXITCODE -ne 0) { throw "vcpkg install failed with exit code $LASTEXITCODE." }
+            break
+        }
+        catch
+        {
+            if ($attempt -ge $attempts) { throw }
+            $delay = 15 * [Math]::Pow(2, $attempt - 1)
+            Write-Warning "Restore attempt $attempt of $attempts failed: $($_.Exception.Message) Retrying in $delay seconds."
+            Start-Sleep -Seconds $delay
+        }
+    }
 
     $share = @(Get-ChildItem -Path $installRoot -Directory |
                ForEach-Object { Join-Path $_.FullName "share\libhttpclient-deps\src" } |

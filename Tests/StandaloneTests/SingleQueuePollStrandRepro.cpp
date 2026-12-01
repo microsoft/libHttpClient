@@ -17,6 +17,10 @@
 
 #include <cstdio>
 
+// Private test API from Source/Task/XTaskQueuePriv.h (that header needs the
+// library's internal pch macros, so declare just what we use).
+STDAPI_(bool) XTaskQueueUninitialize(_In_ uint32_t timeoutMilliseconds) noexcept;
+
 int main()
 {
     hc_test::SingleQueuePollStrandConfig cfg{};
@@ -33,6 +37,11 @@ int main()
     std::fflush(stdout);
 
     bool ok = hc_test::RunSingleQueuePollStrandScenario(cfg, &failedIteration, &pollsAtStall);
+
+    // A closed queue's last reference can be dropped on the timer worker after
+    // the scenario returns. Wait for it so process exit doesn't destroy
+    // library globals that thread is still using.
+    XTaskQueueUninitialize(5000);
 
     if (!ok)
     {

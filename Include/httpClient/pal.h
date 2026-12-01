@@ -5,7 +5,7 @@
 #endif
 
 #pragma once
-#if HC_PLATFORM != HC_PLATFORM_ANDROID && HC_PLATFORM != HC_PLATFORM_LINUX && !HC_PLATFORM_IS_APPLE
+#if defined(_MSC_VER)
 #pragma warning(disable: 4062) // enumerator 'identifier' in switch of enum 'enumeration' is not handled
 #pragma warning(disable: 4702) // unreachable code
 #endif
@@ -18,7 +18,7 @@
 
 #include <httpClient/config.h>
 
-#if _WIN32
+#if defined(_WIN32)
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
