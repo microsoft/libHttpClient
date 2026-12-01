@@ -168,12 +168,13 @@ if (BUILD_SHARED_LIBS)
     "${HC_TARGET_NAME}"
     PRIVATE
       log
-      # Following should be moved to target_link_options when available with cmake 3.13
-      -Wl,--version-script,${CMAKE_CURRENT_SOURCE_DIR}/libHttpClient.Android.map.txt
-      # This causes the linker to emit an error when a version script names a
-      # symbol that is not found, rather than silently ignoring that line.
-      -Wl,--no-undefined-version
   )
+
+  # AGP 4.2 treats library-role fragments as runtime filenames. LINK_FLAGS also
+  # supports the CMake 3.6 minimum, unlike target_link_options (3.13).
+  set_property(TARGET "${HC_TARGET_NAME}"
+      APPEND_STRING PROPERTY LINK_FLAGS
+      " -Wl,--version-script,\"${CMAKE_CURRENT_SOURCE_DIR}/libHttpClient.Android.map.txt\" -Wl,--no-undefined-version")
 
   set_target_properties(
       "${HC_TARGET_NAME}"
