@@ -66,15 +66,35 @@ fi
 
 echo "Restoring libHttpClient third-party sources (${dep_paths[*]})..."
 
-# shellcheck source=/dev/null
-source "$script_dir/bootstrap-vcpkg.sh"
-
 install_root="$script_dir/vcpkg_installed"
 vcpkg_args=(install "--x-manifest-root=$script_dir" "--x-install-root=$install_root")
 if [ "$block_origin" = "1" ]; then
     vcpkg_args+=("--x-asset-sources=clear;x-azurl,$terrapin;x-block-origin")
 fi
-"$XBBL_VCPKG_ROOT/vcpkg" "${vcpkg_args[@]}"
+
+# GitHub intermittently rejects release downloads (vcpkg, ninja, source archives), e.g. with
+# HTTP 618, and vcpkg treats that as permanent. Retry the network steps with a backoff.
+# The bootstrap runs in its own process first so a failure is retried instead of exiting this
+# script; sourcing it afterwards is a fast no-op that exports XBBL_VCPKG_ROOT.
+attempts=4
+attempt=1
+while :; do
+    if bash "$script_dir/bootstrap-vcpkg.sh"; then
+        # shellcheck source=/dev/null
+        source "$script_dir/bootstrap-vcpkg.sh"
+        if "$XBBL_VCPKG_ROOT/vcpkg" "${vcpkg_args[@]}"; then
+            break
+        fi
+    fi
+    if [ "$attempt" -ge "$attempts" ]; then
+        echo "Restoring libHttpClient third-party sources failed after $attempts attempts." >&2
+        exit 1
+    fi
+    delay=$((15 * (1 << (attempt - 1))))
+    echo "Restore attempt $attempt of $attempts failed; retrying in $delay seconds." >&2
+    sleep "$delay"
+    attempt=$((attempt + 1))
+done
 
 share=()
 for d in "$install_root"/*/share/libhttpclient-deps/src; do
