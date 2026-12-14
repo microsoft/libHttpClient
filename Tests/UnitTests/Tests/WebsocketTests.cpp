@@ -473,6 +473,9 @@ namespace
 {
 enum class EarlyFrameTiming { BeforeConnectComplete, AfterConnectComplete };
 enum class EarlyFrameKind { Text, Binary };
+// How the provider handles a disconnect: report the close from inside Disconnect, report it later from
+// the Work port (as real providers do), or fail Disconnect (the connection drops after the connect completes).
+enum class EarlyFrameClose { Synchronous, Queued, DisconnectFails };
 
 struct EarlyFrameTestState
 {
@@ -482,7 +485,10 @@ struct EarlyFrameTestState
     size_t frameSize{ 0 }; // binary frames only; 0 sends frame i as i + 1 bytes
     size_t maxReceiveBufferSize{ 0 }; // 0 keeps the default
     bool disconnectFromFirstHandler{ false };
-    uint32_t floodFromFirstHandler{ 0 }; // 8,000,000-byte frames the server sends while the first frame is handled
+    uint32_t floodFromFirstHandler{ 0 }; // 8,000,000-byte frames the server sends while the first frame is handled (after any disconnect)
+    EarlyFrameClose close{ EarlyFrameClose::Synchronous };
+    bool closeAfterHeldEventsDelivered{ false }; // the provider reports a close once held frames are delivered
+    uint32_t connectCompletions{ 0 };
     HRESULT connectResultHr{ S_OK };
     XTaskQueueHandle queue{ nullptr };
     HCWebsocketHandle providerHandle{ nullptr };
@@ -560,6 +566,10 @@ void ReplyToEarlyFrame(HCWebsocketHandle websocket)
 {
     uint32_t const index = g_earlyFrame.framesReceived++;
     VERIFY_IS_TRUE(index < std::size(g_earlyFrame.replyAsync));
+    if (index == 0 && g_earlyFrame.disconnectFromFirstHandler)
+    {
+        g_earlyFrame.replyHr[index] = HCWebSocketDisconnect(websocket);
+    }
     if (index == 0 && g_earlyFrame.floodFromFirstHandler)
     {
         HCWebSocketBinaryMessageFunction binaryMessageFunc = nullptr;
@@ -573,7 +583,6 @@ void ReplyToEarlyFrame(HCWebsocketHandle websocket)
     }
     if (index == 0 && g_earlyFrame.disconnectFromFirstHandler)
     {
-        g_earlyFrame.replyHr[index] = HCWebSocketDisconnect(websocket);
         return;
     }
 
@@ -607,6 +616,39 @@ void CALLBACK EarlyFrameClientClose(HCWebsocketHandle /*websocket*/, HCWebSocket
     g_earlyFrame.events += "close;";
 }
 
+void ReportEarlyFrameClose(HCWebsocketHandle providerHandle)
+{
+    HCWebSocketCloseEventFunction closeFunc = nullptr;
+    void* closeContext = nullptr;
+    VERIFY_SUCCEEDED(HCWebSocketGetEventFunctions(providerHandle, nullptr, nullptr, &closeFunc, &closeContext));
+    closeFunc(providerHandle, g_HCWebSocketDisconnect_CloseStatus, closeContext);
+}
+
+HRESULT CALLBACK EarlyFrameDisconnect(
+    _In_ HCWebsocketHandle websocket,
+    _In_ HCWebSocketCloseStatus closeStatus,
+    _In_opt_ void* context
+    )
+{
+    switch (g_earlyFrame.close)
+    {
+    case EarlyFrameClose::Queued:
+        g_HCWebSocketDisconnect_Called = true;
+        g_HCWebSocketDisconnect_CloseStatus = closeStatus;
+        VERIFY_SUCCEEDED(XTaskQueueSubmitCallback(g_earlyFrame.queue, XTaskQueuePort::Work, websocket, [](void* providerHandle, bool)
+        {
+            ReportEarlyFrameClose(static_cast<HCWebsocketHandle>(providerHandle));
+        }));
+        return S_OK;
+    case EarlyFrameClose::DisconnectFails:
+        g_HCWebSocketDisconnect_Called = true;
+        g_HCWebSocketDisconnect_CloseStatus = closeStatus;
+        return E_FAIL;
+    default:
+        return Test_Internal_HCWebSocketDisconnect(websocket, closeStatus, context);
+    }
+}
+
 void DrainQueue(XTaskQueueHandle queue)
 {
     bool dispatched = true;
@@ -626,7 +668,7 @@ HRESULT RunEarlyFrameConnect()
     g_HCWebSocketSendBinaryMessage_Called = false;
     g_HCWebSocketDisconnect_Called = false;
 
-    VERIFY_ARE_EQUAL(S_OK, HCSetWebSocketFunctions(EarlyFrameConnectAsync, Test_Internal_HCWebSocketSendMessageAsync, Test_Internal_HCWebSocketSendBinaryMessageAsync, Test_Internal_HCWebSocketDisconnect, nullptr));
+    VERIFY_ARE_EQUAL(S_OK, HCSetWebSocketFunctions(EarlyFrameConnectAsync, Test_Internal_HCWebSocketSendMessageAsync, Test_Internal_HCWebSocketSendBinaryMessageAsync, EarlyFrameDisconnect, nullptr));
     VERIFY_ARE_EQUAL(S_OK, HCInitialize(nullptr));
     VERIFY_ARE_EQUAL(S_OK, XTaskQueueCreate(XTaskQueueDispatchMode::Manual, XTaskQueueDispatchMode::Manual, &g_earlyFrame.queue));
 
@@ -636,18 +678,31 @@ HRESULT RunEarlyFrameConnect()
     {
         VERIFY_ARE_EQUAL(S_OK, HCWebSocketSetMaxReceiveBufferSize(websocket, g_earlyFrame.maxReceiveBufferSize));
     }
+    if (g_earlyFrame.closeAfterHeldEventsDelivered)
+    {
+        WebSocket::SetHeldEventsDeliveredTestHook([](void*) { ReportEarlyFrameClose(g_earlyFrame.providerHandle); }, nullptr);
+    }
 
     XAsyncBlock connectAsync{};
     connectAsync.queue = g_earlyFrame.queue;
+    connectAsync.callback = [](XAsyncBlock*) { ++g_earlyFrame.connectCompletions; };
     VERIFY_ARE_EQUAL(S_OK, HCWebSocketConnectAsync("wss://example.com", "", websocket, &connectAsync));
     DrainQueue(g_earlyFrame.queue);
+    WebSocket::SetHeldEventsDeliveredTestHook(nullptr, nullptr);
 
     HRESULT connectHr = XAsyncGetStatus(&connectAsync, false);
+    VERIFY_ARE_NOT_EQUAL(E_PENDING, connectHr);
+    VERIFY_ARE_EQUAL(1u, g_earlyFrame.connectCompletions);
     if (SUCCEEDED(connectHr))
     {
         WebSocketCompletionResult result{};
         VERIFY_ARE_EQUAL(S_OK, HCGetWebSocketConnectResult(&connectAsync, &result));
         connectHr = result.errorCode;
+    }
+    if (g_earlyFrame.close == EarlyFrameClose::DisconnectFails && FAILED(connectHr))
+    {
+        // The provider rejected the close, so the connection only ends when it drops.
+        ReportEarlyFrameClose(g_earlyFrame.providerHandle);
     }
     if (SUCCEEDED(connectHr) && !g_earlyFrame.disconnectFromFirstHandler)
     {
@@ -1619,6 +1674,71 @@ public:
         VERIFY_ARE_EQUAL_STR("binary:1;", g_earlyFrame.events.c_str());
         VERIFY_IS_TRUE(g_HCWebSocketDisconnect_Called);
         VERIFY_ARE_EQUAL(static_cast<uint32_t>(HCWebSocketCloseStatus::PolicyViolation), static_cast<uint32_t>(g_HCWebSocketDisconnect_CloseStatus));
+    }
+
+    // As real providers do, the close is reported after Disconnect returns; the connect fails once it is.
+    DEFINE_TEST_CASE(TestTooMuchDataDuringConnectWithQueuedCloseFailsConnect)
+    {
+        g_earlyFrame = EarlyFrameTestState{};
+        g_earlyFrame.kind = EarlyFrameKind::Binary;
+        g_earlyFrame.frameCount = 5;
+        g_earlyFrame.frameSize = 8000000;
+        g_earlyFrame.close = EarlyFrameClose::Queued;
+        VERIFY_ARE_EQUAL(E_FAIL, RunEarlyFrameConnect());
+        VERIFY_ARE_EQUAL_STR("", g_earlyFrame.events.c_str());
+        VERIFY_IS_TRUE(g_HCWebSocketDisconnect_Called);
+        VERIFY_ARE_EQUAL(static_cast<uint32_t>(HCWebSocketCloseStatus::PolicyViolation), static_cast<uint32_t>(g_HCWebSocketDisconnect_CloseStatus));
+    }
+
+    // If the provider rejects the close, the connect fails right away; the later close raises no close event.
+    DEFINE_TEST_CASE(TestTooMuchDataDuringConnectWhenDisconnectFailsFailsConnect)
+    {
+        g_earlyFrame = EarlyFrameTestState{};
+        g_earlyFrame.kind = EarlyFrameKind::Binary;
+        g_earlyFrame.frameCount = 5;
+        g_earlyFrame.frameSize = 8000000;
+        g_earlyFrame.close = EarlyFrameClose::DisconnectFails;
+        VERIFY_ARE_EQUAL(E_FAIL, RunEarlyFrameConnect());
+        VERIFY_ARE_EQUAL_STR("", g_earlyFrame.events.c_str());
+        VERIFY_IS_TRUE(g_HCWebSocketDisconnect_Called);
+    }
+
+    // If the provider reports a close before the connection is closed for the overflow, the connect fails
+    // without asking the provider to close.
+    DEFINE_TEST_CASE(TestTooMuchDataDuringConnectThenProviderCloseFailsConnect)
+    {
+        g_earlyFrame = EarlyFrameTestState{};
+        g_earlyFrame.kind = EarlyFrameKind::Binary;
+        g_earlyFrame.frameCount = 5;
+        g_earlyFrame.frameSize = 8000000;
+        g_earlyFrame.closeAfterHeldEventsDelivered = true;
+        VERIFY_ARE_EQUAL(E_FAIL, RunEarlyFrameConnect());
+        VERIFY_ARE_EQUAL_STR("", g_earlyFrame.events.c_str());
+        VERIFY_IS_FALSE(g_HCWebSocketDisconnect_Called);
+    }
+
+    // A handler of a held frame asks to close, then the server sends too much. Whether the provider reports
+    // that close synchronously, later, or never (it rejected the close), the connect fails exactly once and
+    // the client gets no close event.
+    DEFINE_TEST_CASE(TestTooMuchDataAfterHandlerDisconnectFailsConnect)
+    {
+        for (auto closeMode : { EarlyFrameClose::Synchronous, EarlyFrameClose::Queued, EarlyFrameClose::DisconnectFails })
+        {
+            g_earlyFrame = EarlyFrameTestState{};
+            g_earlyFrame.kind = EarlyFrameKind::Binary;
+            g_earlyFrame.disconnectFromFirstHandler = true;
+            g_earlyFrame.floodFromFirstHandler = 5;
+            g_earlyFrame.close = closeMode;
+            VERIFY_ARE_EQUAL(E_FAIL, RunEarlyFrameConnect());
+            VERIFY_ARE_EQUAL_STR("binary:1;", g_earlyFrame.events.c_str());
+            HRESULT expectedDisconnectHr = S_OK;
+            if (closeMode == EarlyFrameClose::DisconnectFails)
+            {
+                expectedDisconnectHr = E_FAIL;
+            }
+            VERIFY_ARE_EQUAL(expectedDisconnectHr, g_earlyFrame.replyHr[0]);
+            VERIFY_ARE_EQUAL(static_cast<uint32_t>(HCWebSocketCloseStatus::Normal), static_cast<uint32_t>(g_HCWebSocketDisconnect_CloseStatus));
+        }
     }
 
     // A receive buffer configured larger than the default message-size limit raises the limit with it.

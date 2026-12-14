@@ -210,9 +210,12 @@ private:
     static bool DeliverHeldEvents(_In_ HCWebsocketHandle handle);
     bool HeldEventsOverflowed() const noexcept;
     // After the server sent more during connect than can be held, ConnectComplete asks the provider to close
-    // the connection and fails the connect. Returns true if CloseFunc will complete the connect when the close
-    // is reported, or false if the caller must complete it.
+    // the connection and fails the connect. Returns true only if this call moved the WebSocket from Connected
+    // to Disconnecting and the provider accepted the close, in which case CloseFunc completes the connect when
+    // the close is reported. Otherwise returns false and the caller completes the connect.
     bool CloseAfterHeldEventsOverflow(_In_ XAsyncBlock* connectAsyncBlock) noexcept;
+    // Hands a close admitted by Disconnect or CloseAfterHeldEventsOverflow to the provider.
+    HRESULT DisconnectProvider(_In_ HCWebsocketHandle providerHandle, _In_ HCWebSocketCloseStatus closeStatus) noexcept;
 
     static void InvokeMessageHandlers(HCWebsocketHandle handle, const char* message);
     static void InvokeBinaryMessageHandlers(HCWebsocketHandle handle, const uint8_t* bytes, uint32_t payloadSize);

@@ -468,13 +468,18 @@ HRESULT WebSocket::Disconnect(HCWebSocketCloseStatus closeStatus)
         providerObserver = RetainProviderObserverLockHeld();
     }
 
+    return DisconnectProvider(providerObserver.get(), closeStatus);
+}
+
+HRESULT WebSocket::DisconnectProvider(_In_ HCWebsocketHandle providerHandle, _In_ HCWebSocketCloseStatus closeStatus) noexcept
+{
 #ifdef HC_UNITTEST_API
     InvokeProviderCallTestHook();
 #endif
 
     try
     {
-        return m_provider.Disconnect(providerObserver.get(), closeStatus);
+        return m_provider.Disconnect(providerHandle, closeStatus);
     }
     catch (...)
     {
@@ -945,19 +950,22 @@ bool WebSocket::HeldEventsOverflowed() const noexcept
 
 bool WebSocket::CloseAfterHeldEventsOverflow(_In_ XAsyncBlock* connectAsyncBlock) noexcept
 {
+    ObserverPtr providerObserver;
     {
         std::lock_guard<DefaultUnnamedMutex> lock{ m_stateMutex };
-        if (m_state == State::Disconnected || !m_providerContext)
+        if (m_state != State::Connected || !m_providerContext)
         {
-            // The provider already reported a close, which raised no close event (see CloseFunc).
+            // Either the provider already reported a close, or a handler of an event delivered before the overflow
+            // already asked to close (and that close may never be reported if the provider rejected it). The caller
+            // completes the connect; a close reported later raises no close event (see CloseFunc).
             return false;
         }
-        // If a handler of an event delivered before the overflow already requested a close, Disconnect
-        // returns S_OK and the connect still completes when the provider reports the close.
+        m_state = State::Disconnecting;
         m_connectAwaitingClose = connectAsyncBlock;
+        providerObserver = RetainProviderObserverLockHeld();
     }
 
-    HRESULT const hr{ Disconnect(HCWebSocketCloseStatus::PolicyViolation) };
+    HRESULT const hr{ DisconnectProvider(providerObserver.get(), HCWebSocketCloseStatus::PolicyViolation) };
     if (SUCCEEDED(hr))
     {
         return true;
