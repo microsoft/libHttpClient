@@ -35,6 +35,12 @@ NAMESPACE_XBOX_HTTP_CLIENT_TEST_BEGIN
 bool g_memAllocCalled = false;
 bool g_memFreeCalled = false;
 
+// Background threads left over from earlier tests may allocate and free through these hooks at any
+// time, so TestMem identifies its own buffer by size and tracks only that pointer.
+static std::atomic<size_t> g_memWatchedSize{ 0 };
+static std::atomic<void*> g_memWatchedAlloc{ nullptr };
+static std::atomic<bool> g_memWatchedFreed{ false };
+
 _Ret_maybenull_ _Post_writable_byte_size_(size) void* STDAPIVCALLTYPE MemAlloc(
     _In_ size_t size,
     _In_ HCMemoryType memoryType
@@ -44,7 +50,12 @@ _Ret_maybenull_ _Post_writable_byte_size_(size) void* STDAPIVCALLTYPE MemAlloc(
     g_memAllocCalled = true;
     // malloc/free, like the library's default hooks: process-lifetime task-queue objects that were
     // allocated before a test installed these hooks may be freed through them (and vice versa).
-    return malloc(size);
+    void* pointer = malloc(size);
+    if (size != 0 && size == g_memWatchedSize)
+    {
+        g_memWatchedAlloc = pointer;
+    }
+    return pointer;
 }
 
 void STDAPIVCALLTYPE MemFree(
@@ -54,6 +65,10 @@ void STDAPIVCALLTYPE MemFree(
 {
     UNREFERENCED_PARAMETER(memoryType);
     g_memFreeCalled = true;
+    if (pointer != nullptr && pointer == g_memWatchedAlloc)
+    {
+        g_memWatchedFreed = true;
+    }
     free(pointer);
 }
 
@@ -107,22 +122,22 @@ public:
     DEFINE_TEST_CASE(TestMem)
     {
         DEFINE_TEST_CASE_PROPERTIES(TestMem);
-        g_memAllocCalled = false;
-        g_memFreeCalled = false;
+        constexpr size_t elementCount = 10000;
+        g_memWatchedAlloc = nullptr;
+        g_memWatchedFreed = false;
+        g_memWatchedSize = elementCount * sizeof(int);
 
         VERIFY_ARE_EQUAL(S_OK, HCMemSetFunctions(&MemAlloc, &MemFree));
 
         {
             http_internal_vector<int> v;
-            v.reserve(10000);
+            v.reserve(elementCount);
 
-            VERIFY_ARE_EQUAL(true, g_memAllocCalled);
-            VERIFY_ARE_EQUAL(false, g_memFreeCalled);
-            g_memAllocCalled = false;
-            g_memFreeCalled = false;
+            VERIFY_IS_NOT_NULL(v.data());
+            VERIFY_IS_TRUE(g_memWatchedAlloc.load() == v.data());
+            VERIFY_ARE_EQUAL(false, g_memWatchedFreed.load());
         }
-        VERIFY_ARE_EQUAL(false, g_memAllocCalled);
-        VERIFY_ARE_EQUAL(true, g_memFreeCalled);
+        VERIFY_ARE_EQUAL(true, g_memWatchedFreed.load());
 
         HCMemAllocFunction memAllocFunc = nullptr;
         HCMemFreeFunction memFreeFunc = nullptr;
@@ -132,17 +147,18 @@ public:
 
         VERIFY_ARE_EQUAL(S_OK, HCMemSetFunctions(nullptr, nullptr));
 
-        g_memAllocCalled = false;
-        g_memFreeCalled = false;
+        g_memWatchedAlloc = nullptr;
+        g_memWatchedFreed = false;
         {
             http_internal_vector<int> v;
-            v.reserve(10000);
+            v.reserve(elementCount);
 
-            VERIFY_ARE_EQUAL(false, g_memAllocCalled);
-            VERIFY_ARE_EQUAL(false, g_memFreeCalled);
+            VERIFY_IS_NOT_NULL(v.data());
+            VERIFY_IS_NULL(g_memWatchedAlloc.load());
         }
-        VERIFY_ARE_EQUAL(false, g_memAllocCalled);
-        VERIFY_ARE_EQUAL(false, g_memFreeCalled);
+        VERIFY_IS_NULL(g_memWatchedAlloc.load());
+        VERIFY_ARE_EQUAL(false, g_memWatchedFreed.load());
+        g_memWatchedSize = 0;
     }
 
     DEFINE_TEST_CASE(TestInit)
