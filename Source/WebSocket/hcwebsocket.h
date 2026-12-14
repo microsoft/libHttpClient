@@ -208,6 +208,11 @@ private:
     // Returns whether the WebSocket was Disconnected when delivery finished, decided under the same lock
     // that stops holding newer events (a close after that point raises a close event as usual).
     static bool DeliverHeldEvents(_In_ HCWebsocketHandle handle);
+    bool HeldEventsOverflowed() const noexcept;
+    // After the server sent more during connect than can be held, ConnectComplete asks the provider to close
+    // the connection and fails the connect. Returns true if CloseFunc will complete the connect when the close
+    // is reported, or false if the caller must complete it.
+    bool CloseAfterHeldEventsOverflow(_In_ XAsyncBlock* connectAsyncBlock) noexcept;
 
     static void InvokeMessageHandlers(HCWebsocketHandle handle, const char* message);
     static void InvokeBinaryMessageHandlers(HCWebsocketHandle handle, const uint8_t* bytes, uint32_t payloadSize);
@@ -269,6 +274,9 @@ private:
     ProviderContext* m_providerContext{ nullptr }; // guarded by m_stateMutex
 
     http_internal_vector<HeldEvent> m_heldEvents; // guarded by m_stateMutex
+    size_t m_heldEventsSize{ 0 }; // guarded by m_stateMutex
+    bool m_heldEventsOverflowed{ false }; // guarded by m_stateMutex
+    XAsyncBlock* m_connectAwaitingClose{ nullptr }; // guarded by m_stateMutex
     bool m_deliveringHeldEvents{ false }; // guarded by m_stateMutex
 
     // Stable routing provider for this WebSocket. Hybrid providers may delegate internally,
