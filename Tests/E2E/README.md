@@ -187,7 +187,7 @@ E2E_TEST(http_example)
 | `http_global_request_limit_queues` | Runs | Skipped: `HCSettingsSetGlobalRequestLimit` is `E_NOTIMPL` off WinHTTP (by design) |
 | `ws_inflight_send_completes_on_disconnect`, `winhttp_provider_teardown_survives_allocation_failure` | Run | Not built: they cover the WinHTTP provider (#1057, #1054) |
 | `ws_legacy_oversized_message_fragments` | Fragment callback | No fragment API; the message arrives whole (legacy 32 MB cap) |
-| `ws_deterministic_too_large_closes`, `ws_compression_negotiated` | Skipped if `HCWebSocketSetOptions` returns `E_NOT_SUPPORTED` (compression not compiled in, e.g. the first CI build of a fresh clone; #1034) | Compression test skipped likewise when built with `HC_ENABLE_WEBSOCKET_COMPRESSION=OFF` |
+| `ws_deterministic_too_large_closes`, `ws_compression_negotiated`, `ws_connect_failure_inside_wspp_connect_completes` | Skipped if `HCWebSocketSetOptions` returns `E_NOT_SUPPORTED` (compression not compiled in, e.g. the first CI build of a fresh clone; #1034). The last one requests compression only to select the websocketpp client | Compression test skipped likewise when built with `HC_ENABLE_WEBSOCKET_COMPRESSION=OFF`; `ws_connect_failure_inside_wspp_connect_completes` runs either way |
 
 NSURLSession (macOS) differs from WinHTTP in two more places, besides the two Windows-only skips above:
 
