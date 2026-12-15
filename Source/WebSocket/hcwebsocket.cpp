@@ -326,7 +326,7 @@ void CALLBACK WebSocket::ConnectComplete(XAsyncBlock* async)
     // known (so a handler replying to the server's first frame can send). Until delivery finishes, newer frames
     // are held behind them to preserve order. The retained observer keeps the WebSocket alive throughout.
     ObserverPtr heldEventsObserver;
-    if (!ws->m_heldEvents.empty())
+    if (!ws->m_heldEvents.empty() || ws->m_heldEventsOverflowed)
     {
         ws->m_deliveringHeldEvents = true;
         context->observer->AddRef();
@@ -365,6 +365,16 @@ void CALLBACK WebSocket::ConnectComplete(XAsyncBlock* async)
         {
             HC_TRACE_WARNING(WEBSOCKET, "WebSocket::ConnectComplete [ID %llu] the connection closed while delivering messages received during connect", TO_ULL(websocket->id));
             hr = E_FAIL;
+        }
+        else if (connected && websocket->HeldEventsOverflowed())
+        {
+            HC_TRACE_ERROR(WEBSOCKET, "WebSocket::ConnectComplete [ID %llu] the server sent more data during connect than can be held; closing the connection and failing the connect", TO_ULL(websocket->id));
+            hr = E_FAIL;
+            if (websocket->CloseAfterHeldEventsOverflow(context->clientAsyncBlock))
+            {
+                // CloseFunc completes the connect once the provider reports the close.
+                return;
+            }
         }
         heldEventsObserver.reset();
     }
@@ -458,13 +468,18 @@ HRESULT WebSocket::Disconnect(HCWebSocketCloseStatus closeStatus)
         providerObserver = RetainProviderObserverLockHeld();
     }
 
+    return DisconnectProvider(providerObserver.get(), closeStatus);
+}
+
+HRESULT WebSocket::DisconnectProvider(_In_ HCWebsocketHandle providerHandle, _In_ HCWebSocketCloseStatus closeStatus) noexcept
+{
 #ifdef HC_UNITTEST_API
     InvokeProviderCallTestHook();
 #endif
 
     try
     {
-        return m_provider.Disconnect(providerObserver.get(), closeStatus);
+        return m_provider.Disconnect(providerHandle, closeStatus);
     }
     catch (...)
     {
@@ -810,6 +825,20 @@ void CALLBACK WebSocket::CloseFunc(
         stateLock.unlock();
         return;
     }
+
+    if (websocket->m_heldEventsOverflowed)
+    {
+        // ConnectComplete closed the connection because the server sent too much during connect (see
+        // CloseAfterHeldEventsOverflow). The client's connect fails, so it gets no close event.
+        XAsyncBlock* const connectAsyncBlock{ websocket->m_connectAwaitingClose };
+        websocket->m_connectAwaitingClose = nullptr;
+        stateLock.unlock();
+        if (connectAsyncBlock)
+        {
+            XAsyncComplete(connectAsyncBlock, E_FAIL, sizeof(WebSocketCompletionResult));
+        }
+        return;
+    }
     stateLock.unlock();
 
     InvokeCloseHandlers(handle, status);
@@ -826,10 +855,32 @@ bool WebSocket::HoldEventIfNotReady(
     // The connect's internal completion, which moves the WebSocket to Connected, runs a Work port hop after the
     // provider completes the connect, and providers may report the server's first frames before or meanwhile.
     // Hold those frames so client handlers don't run (and fail to send) before the WebSocket is Connected.
+    // The client controls when that hop runs, so the memory held is capped at what a single message may use:
+    // room for one message of the default message-size limit, or of the configured receive buffer size if
+    // larger. Past the cap, held frames are dropped, and so is every later frame, because ConnectComplete
+    // then closes the connection and fails the connect. Dropped frames are freed after m_stateMutex is released.
+    http_internal_vector<HeldEvent> dropped;
     std::lock_guard<DefaultUnnamedMutex> lock{ m_stateMutex };
+    if (m_heldEventsOverflowed)
+    {
+        return true;
+    }
     if (m_state != State::Connecting && !m_deliveringHeldEvents)
     {
         return false;
+    }
+
+    size_t const messageSize{ message ? std::strlen(message) : 0 };
+    size_t const eventSize{ sizeof(HeldEvent) + messageSize + (payloadBytes ? payloadSize : 0) };
+    size_t const maxMessageSize{ (std::max)(WEBSOCKET_RECVBUFFER_MAXSIZE_DETERMINISTIC_DEFAULT, m_maxReceiveBufferSize) };
+    size_t const maxHeldEventsSize{ maxMessageSize <= SIZE_MAX - sizeof(HeldEvent) ? maxMessageSize + sizeof(HeldEvent) : SIZE_MAX };
+    if (eventSize > maxHeldEventsSize - m_heldEventsSize)
+    {
+        HC_TRACE_ERROR(WEBSOCKET, "WebSocket [ID %llu] received more than %zu bytes before the connect completed; dropping them, and the connect will fail", TO_ULL(id), maxHeldEventsSize);
+        m_heldEventsOverflowed = true;
+        dropped.swap(m_heldEvents);
+        m_heldEventsSize = 0;
+        return true;
     }
 
     try
@@ -838,7 +889,7 @@ bool WebSocket::HoldEventIfNotReady(
         event.type = type;
         if (message)
         {
-            event.message = message;
+            event.message.assign(message, messageSize);
         }
         if (payloadBytes && payloadSize > 0)
         {
@@ -846,6 +897,7 @@ bool WebSocket::HoldEventIfNotReady(
         }
         event.isLastFragment = isLastFragment;
         m_heldEvents.push_back(std::move(event));
+        m_heldEventsSize += eventSize;
     }
     catch (...)
     {
@@ -869,6 +921,7 @@ bool WebSocket::DeliverHeldEvents(_In_ HCWebsocketHandle handle)
                 return websocket->m_state == State::Disconnected;
             }
             events.swap(websocket->m_heldEvents);
+            websocket->m_heldEventsSize = 0;
         }
 
         for (auto const& event : events)
@@ -887,6 +940,46 @@ bool WebSocket::DeliverHeldEvents(_In_ HCWebsocketHandle handle)
             }
         }
     }
+}
+
+bool WebSocket::HeldEventsOverflowed() const noexcept
+{
+    std::lock_guard<DefaultUnnamedMutex> lock{ m_stateMutex };
+    return m_heldEventsOverflowed;
+}
+
+bool WebSocket::CloseAfterHeldEventsOverflow(_In_ XAsyncBlock* connectAsyncBlock) noexcept
+{
+    ObserverPtr providerObserver;
+    {
+        std::lock_guard<DefaultUnnamedMutex> lock{ m_stateMutex };
+        if (m_state != State::Connected || !m_providerContext)
+        {
+            // Either the provider already reported a close, or a handler of an event delivered before the overflow
+            // already asked to close (and that close may never be reported if the provider rejected it). The caller
+            // completes the connect; a close reported later raises no close event (see CloseFunc).
+            return false;
+        }
+        m_state = State::Disconnecting;
+        m_connectAwaitingClose = connectAsyncBlock;
+        providerObserver = RetainProviderObserverLockHeld();
+    }
+
+    HRESULT const hr{ DisconnectProvider(providerObserver.get(), HCWebSocketCloseStatus::PolicyViolation) };
+    if (SUCCEEDED(hr))
+    {
+        return true;
+    }
+    HC_TRACE_ERROR(WEBSOCKET, "WebSocket [ID %llu] failed to close the connection after receiving too much during connect (hr=0x%08x)", TO_ULL(id), hr);
+
+    // Unless a close reported meanwhile already took the connect to complete it, the caller completes it.
+    std::lock_guard<DefaultUnnamedMutex> lock{ m_stateMutex };
+    if (m_connectAwaitingClose == connectAsyncBlock)
+    {
+        m_connectAwaitingClose = nullptr;
+        return false;
+    }
+    return true;
 }
 
 void WebSocket::InvokeMessageHandlers(
