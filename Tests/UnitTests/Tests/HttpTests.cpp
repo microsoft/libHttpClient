@@ -155,9 +155,11 @@ public:
 
             VERIFY_IS_NOT_NULL(v.data());
             VERIFY_IS_NULL(g_memWatchedAlloc.load());
+            // If the custom free hook were still installed, it would flag this buffer when v is destroyed.
+            g_memWatchedAlloc = v.data();
         }
-        VERIFY_IS_NULL(g_memWatchedAlloc.load());
         VERIFY_ARE_EQUAL(false, g_memWatchedFreed.load());
+        g_memWatchedAlloc = nullptr;
         g_memWatchedSize = 0;
     }
 
