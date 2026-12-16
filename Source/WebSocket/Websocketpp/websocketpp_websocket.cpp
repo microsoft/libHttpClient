@@ -977,6 +977,13 @@ private:
         websocketpp::lib::error_code connectError
     )
     {
+        // A worker that was created but never released by connect_impl exits as soon as it runs; it
+        // still holds a reference to the client, so join it before releasing the client.
+        if (m_websocketThread.joinable())
+        {
+            m_websocketThread.join();
+        }
+
         {
             std::lock_guard<std::recursive_mutex> lock{ m_wsppClientLock };
 
@@ -1043,6 +1050,14 @@ private:
             sharedThis->set_response_headers<WebsocketConfigType>(hdl);
             sharedThis->set_connection_error<WebsocketConfigType>();
             sharedThis->set_connect_status<WebsocketConfigType>();
+            if (sharedThis->m_connectStarting)
+            {
+                // websocketpp failed synchronously inside client.connect() (for example, a proxy URI
+                // it can't use). Shutting down here could delete the client while connect_impl is
+                // still using it, so connect_impl completes the failure once connect() returns.
+                sharedThis->m_connectFailedInline = true;
+                return;
+            }
             sharedThis->shutdown_wspp_impl<WebsocketConfigType>(
                 [
                     sharedThis,
@@ -1243,16 +1258,24 @@ private:
                 m_websocketThreadExited = false;
             }
 
-            client.connect(con);
+            struct client_context
+            {
+                client_context(websocketpp::client<WebsocketConfigType>& _client) : client(_client) {}
+                websocketpp::client<WebsocketConfigType>& client;
+                std::mutex startupMutex;
+                bool connectStarted{ false };
+            };
+            std::shared_ptr<client_context> context;
+            std::unique_lock<std::mutex> startupLock;
 
+            // The worker thread is created and published in m_websocketThread before client.connect(),
+            // so any shutdown triggered by the connection sees it and joins it before releasing the
+            // client. The worker waits on startupMutex until client.connect() has returned, keeping
+            // websocketpp's connect-then-run order.
             try
             {
-                struct client_context
-                {
-                    client_context(websocketpp::client<WebsocketConfigType>& _client) : client(_client) {}
-                    websocketpp::client<WebsocketConfigType>& client;
-                };
-                auto context = http_allocate_shared<client_context>(client);
+                context = http_allocate_shared<client_context>(client);
+                startupLock = std::unique_lock<std::mutex>{ context->startupMutex };
 
                 m_websocketThread = std::thread([context, sharedThis, id{ m_hcWebsocketHandle->websocket->id }]()
                 {
@@ -1267,6 +1290,14 @@ private:
                             websocket->m_websocketThreadStateCondition.notify_all();
                         }
                     } threadExitGuard{ sharedThis };
+
+                    {
+                        std::lock_guard<std::mutex> lock{ context->startupMutex };
+                        if (!context->connectStarted)
+                        {
+                            return;
+                        }
+                    }
 
                     HC_TRACE_INFORMATION(WEBSOCKET, "id=%u Wspp client work thread starting", id);
 
@@ -1319,26 +1350,72 @@ private:
 
                     HC_TRACE_INFORMATION(WEBSOCKET, "id=%u Wspp client work thread end", id);
                 });
-                hr = S_OK;
             }
             catch (std::system_error const& err)
             {
                 HC_TRACE_ERROR(WEBSOCKET, "Websocket [ID %llu]: couldn't create background websocket thread (%d)", TO_ULL(m_hcWebsocketHandle->websocket->id), err.code().value());
+                con.reset(); // complete_connect_start_failure releases the client, which con must not outlive
                 complete_connect_start_failure<WebsocketConfigType>(async, websocketpp::error::make_error_code(websocketpp::error::general));
                 return S_OK;
             }
             catch (std::exception const& err)
             {
                 HC_TRACE_ERROR(WEBSOCKET, "Websocket [ID %llu]: websocket thread startup failed: %s", TO_ULL(m_hcWebsocketHandle->websocket->id), err.what());
+                con.reset();
                 complete_connect_start_failure<WebsocketConfigType>(async, websocketpp::error::make_error_code(websocketpp::error::general));
                 return S_OK;
             }
             catch (...)
             {
                 HC_TRACE_ERROR(WEBSOCKET, "Websocket [ID %llu]: websocket thread startup failed with unknown exception", TO_ULL(m_hcWebsocketHandle->websocket->id));
+                con.reset();
                 complete_connect_start_failure<WebsocketConfigType>(async, websocketpp::error::make_error_code(websocketpp::error::general));
                 return S_OK;
             }
+
+            m_connectStarting = true;
+            try
+            {
+                client.connect(con);
+            }
+            catch (...)
+            {
+                HC_TRACE_ERROR(WEBSOCKET, "Websocket [ID %llu]: wspp client::connect threw", TO_ULL(m_hcWebsocketHandle->websocket->id));
+                m_connectStarting = false;
+                con.reset(); // complete_connect_start_failure releases the client, which con must not outlive
+                startupLock.unlock(); // connectStarted is still false, so the worker exits without running
+                complete_connect_start_failure<WebsocketConfigType>(async, websocketpp::error::make_error_code(websocketpp::error::general));
+                return S_OK;
+            }
+            m_connectStarting = false;
+
+            if (m_connectFailedInline)
+            {
+                // con is dropped below, before shutdown_wspp_impl could read the close code from it.
+                m_closeCode = ResolveObservedCloseCode(con->get_local_close_code(), con->get_remote_close_code(), con->get_ec());
+            }
+
+            // The connection's socket and strand live on the client's io_service, so it must not outlive
+            // the client. Drop our reference before the worker can run and a shutdown can release the
+            // client; a connect in progress is kept alive by websocketpp's own handlers.
+            con.reset();
+            context->connectStarted = true;
+            startupLock.unlock();
+
+            if (m_connectFailedInline)
+            {
+                // The fail handler ran inside client.connect() and left the shutdown to us; the worker
+                // is published now, so the normal failure path can join it before releasing the client.
+                shutdown_wspp_impl<WebsocketConfigType>(
+                    [
+                        sharedThis,
+                        async
+                    ]
+                {
+                    XAsyncComplete(async, S_OK, sizeof(WebSocketCompletionResult));
+                });
+            }
+            hr = S_OK;
         }
 
         return hr;
@@ -1739,10 +1816,20 @@ private:
     void shutdown_wspp_impl(std::function<void()> shutdownCompleteCallback)
     {
         auto &client = m_client->impl<WebsocketConfigType>();
-        const auto &connection = client.get_con_from_hdl(m_con);
-        auto const localCloseCode = connection->get_local_close_code();
-        auto const remoteCloseCode = connection->get_remote_close_code();
-        m_closeCode = ResolveObservedCloseCode(localCloseCode, remoteCloseCode, connection->get_ec());
+        {
+            // Scoped so this reference is dropped before RunAsync, which can release the client inline;
+            // the connection's socket and strand must not outlive the client's io_service.
+            websocketpp::lib::error_code connectionEc;
+            auto const connection = client.get_con_from_hdl(m_con, connectionEc);
+            if (connection)
+            {
+                auto const localCloseCode = connection->get_local_close_code();
+                auto const remoteCloseCode = connection->get_remote_close_code();
+                m_closeCode = ResolveObservedCloseCode(localCloseCode, remoteCloseCode, connection->get_ec());
+            }
+            // Otherwise connect_impl already released a connection that failed inside client.connect(),
+            // after recording its close code.
+        }
         client.stop_perpetual();
 
         // Yield and wait for background thread to finish
@@ -1941,6 +2028,10 @@ private:
     std::mutex m_websocketThreadStateMutex;
     std::condition_variable m_websocketThreadStateCondition;
     bool m_websocketThreadExited{ true };
+    // Written only on the connecting thread while the worker thread is held at its startup gate, so a
+    // fail handler (inline in client.connect() or later on the worker) always sees current values.
+    bool m_connectStarting{ false };
+    bool m_connectFailedInline{ false };
     XTaskQueueHandle m_backgroundQueue = nullptr;
 
     websocketpp::connection_hdl m_con;
