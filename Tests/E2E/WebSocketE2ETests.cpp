@@ -614,6 +614,73 @@ E2E_TEST_ISOLATED(ws_invalid_uri_connect_failure_releases_websocket)
     E2E_CHECK_HR(HCMemSetFunctions(nullptr, nullptr));
 }
 
+E2E_TEST_ISOLATED(ws_connect_failure_inside_wspp_connect_completes)
+{
+    // websocketpp's client::connect can fail before it returns and run the fail handler on the
+    // calling thread. Here the cause is a socks5 proxy: libHttpClient accepts the URI, but
+    // websocketpp's uri parser rejects the scheme. The fail handler used to start shutdown before
+    // connect_impl had created the I/O thread. Shutdown saw no thread to join and released the
+    // client while websocketpp was still using it. The thread created afterwards then ran on the
+    // freed client, was never joined, and kept the websocket alive. On an Immediate queue the shutdown
+    // runs inline, so the old code fails every time instead of only when the thread pool loses the
+    // race. Counting allocations catches the leaked websocket even when the stray thread hasn't
+    // crashed or reached std::terminate by the time the check runs.
+
+    // The default process queue outlives HCCleanupAsync; create its state before counting (see
+    // ws_invalid_uri_connect_failure_releases_websocket).
+    XTaskQueueHandle processQueue{};
+    E2E_CHECK(XTaskQueueGetCurrentProcessTaskQueue(&processQueue));
+    XTaskQueueCloseHandle(processQueue);
+
+    E2E_CHECK_HR(HCMemSetFunctions(CountingAlloc, CountingFree));
+    E2E_CHECK_HR(HCInitialize(nullptr));
+
+    XTaskQueueHandle queue{};
+    E2E_CHECK_HR(XTaskQueueCreate(XTaskQueueDispatchMode::Immediate, XTaskQueueDispatchMode::Immediate, &queue));
+    {
+        WebSocket ws;
+#if defined(E2E_HTTP_WINHTTP)
+        // RequestCompression selects websocketpp on Win32; it is the only provider elsewhere.
+        SetOptionsOrSkip(ws, HCWebSocketOptions::RequestCompression, "RequestCompression");
+#endif
+        E2E_CHECK_HR(HCWebSocketSetProxyUri(ws, "socks5://127.0.0.1:1"));
+
+        // Heap-allocated and leaked if it never completes, so a late completion can't touch freed memory.
+        auto* connectAsync = new XAsyncBlock{};
+        connectAsync->queue = queue;
+        // The connect must be accepted: if libHttpClient rejected the proxy itself, websocketpp's
+        // connect would never run and the race wouldn't be exercised.
+        E2E_CHECK_HR(HCWebSocketConnectAsync(WsUrl("/ws/echo").c_str(), "", ws, connectAsync));
+        HRESULT hr = WaitAsync(connectAsync, std::chrono::seconds{ 15 });
+        if (hr == E_PENDING)
+        {
+            PoisonProcess("a WebSocket connect that failed inside websocketpp's connect never completed");
+            Fail(__FILE__, __LINE__, "HCWebSocketConnectAsync through an unusable proxy did not complete");
+        }
+        E2E_CHECK_HR(hr);
+        WebSocketCompletionResult result{};
+        E2E_CHECK_HR(HCGetWebSocketConnectResult(connectAsync, &result));
+        delete connectAsync;
+        Info("connect through socks5 proxy: %s (platform error %u)", HrToString(result.errorCode).c_str(), result.platformErrorCode);
+        E2E_CHECK_MSG(FAILED(result.errorCode), "connect through a proxy websocketpp can't use succeeded");
+        // A websocketpp error code shows the failure came from websocketpp's connect, not from libHttpClient.
+        E2E_CHECK_MSG(result.platformErrorCode != 0, "connect failed without a websocketpp error code");
+    }
+
+    HRESULT cleanupHr = CleanupWithTimeout(std::chrono::seconds{ 10 });
+    if (cleanupHr == E_PENDING)
+    {
+        PoisonProcess("HCCleanupAsync hung after a WebSocket connect failed inside websocketpp's connect");
+        Fail(__FILE__, __LINE__, "HCCleanupAsync did not complete");
+    }
+    E2E_CHECK_HR(cleanupHr);
+    XTaskQueueCloseHandle(queue);
+
+    int64_t const live = g_liveAllocations.load();
+    E2E_CHECK_MSG(live == 0, "%lld libHttpClient allocation(s) still live after the handle was closed and HCCleanupAsync completed", static_cast<long long>(live));
+    E2E_CHECK_HR(HCMemSetFunctions(nullptr, nullptr));
+}
+
 #if defined(E2E_HTTP_WINHTTP)
 E2E_TEST(ws_inflight_send_completes_on_disconnect)
 {
