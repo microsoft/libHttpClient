@@ -258,8 +258,11 @@ E2E_TEST(ws_deterministic_too_large_closes)
     // Under the cap: delivered.
     E2E_CHECK_HR(ws.SendBinary(PatternBytes(0, 8 * 1024)));
     E2E_CHECK(ws.WaitForBinary(1));
-    // Over the cap: the socket closes with TooLarge.
-    E2E_CHECK_HR(ws.SendText("__cmd:binary:65536"));
+    // Over the cap: the socket closes with TooLarge. The server sends the oversized reply as soon as it
+    // reads the command, so the client may close before the command's send completes, which then fails
+    // with E_ABORT; either outcome is fine.
+    HRESULT const sendHr = ws.SendText("__cmd:binary:65536");
+    E2E_CHECK_MSG(SUCCEEDED(sendHr) || sendHr == E_ABORT, "ws.SendText(\"__cmd:binary:65536\") failed: 0x%08x", static_cast<unsigned>(sendHr));
     E2E_CHECK_MSG(ws.WaitForClose(), "socket did not close after an oversized message");
     E2E_CHECK_EQ(StatusValue(HCWebSocketCloseStatus::TooLarge), StatusValue(ws.CloseStatus()));
     E2E_CHECK_EQ(size_t{ 1 }, ws.Binaries().size());
@@ -296,10 +299,12 @@ E2E_TEST(ws_server_close_code_propagates)
         E2E_CHECK_EQ(code, StatusValue(ws.CloseStatus()));
     }
 
-    // Server-initiated close in the middle of a session.
+    // Server-initiated close in the middle of a session. The server closes as soon as it reads the
+    // command, so the close may land before the command's send completes, failing it with E_ABORT.
     WebSocket ws;
     ConnectOrFail(ws, "/ws/echo");
-    E2E_CHECK_HR(ws.SendText("__cmd:close:4002"));
+    HRESULT const sendHr = ws.SendText("__cmd:close:4002");
+    E2E_CHECK_MSG(SUCCEEDED(sendHr) || sendHr == E_ABORT, "ws.SendText(\"__cmd:close:4002\") failed: 0x%08x", static_cast<unsigned>(sendHr));
     E2E_CHECK(ws.WaitForClose());
     E2E_CHECK_EQ(4002u, StatusValue(ws.CloseStatus()));
 }
